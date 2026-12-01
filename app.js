@@ -35,7 +35,7 @@ import {
   deleteObject
 } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-storage.js";
 
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 МБ
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const MAX_TEXT_LENGTH = 4000;
 const MAX_DISPLAY_NAME_LENGTH = 60;
 const MAX_QUOTE_TEXT_LENGTH = 300;
@@ -44,23 +44,21 @@ const ONLINE_THRESHOLD_MS = 60 * 1000;
 const TYPING_IDLE_MS = 2500;
 const TYPING_STALE_MS = 4000;
 
-// Подставьте конфигурацию вашего проекта из Firebase Console
 const firebaseConfig = {
-    apiKey: "AIzaSyACE8ZFkdvaJLiIeNnuV2xcDgVg65IX50Y",
-    authDomain: "chatgram-17f0b.firebaseapp.com",
-    projectId: "chatgram-17f0b",
-    storageBucket: "chatgram-17f0b.firebasestorage.app",
-    messagingSenderId: "21726078577",
-    appId: "1:21726078577:web:62910b365979b7a1a79dd0",
-    measurementId: "G-D0Q7XT5WSB"
-  };
+  apiKey: "AIzaSyACE8ZFkdvaJLiIeNnuV2xcDgVg65IX50Y",
+  authDomain: "chatgram-17f0b.firebaseapp.com",
+  projectId: "chatgram-17f0b",
+  storageBucket: "chatgram-17f0b.firebasestorage.app",
+  messagingSenderId: "21726078577",
+  appId: "1:21726078577:web:62910b365979b7a1a79dd0",
+  measurementId: "G-D0Q7XT5WSB"
+};
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 const storage = getStorage(app);
 
-// Сохраняем сессию входа в Mini App (с fallback в память, если localStorage недоступен)
 setPersistence(auth, browserLocalPersistence).catch(() => {
   setPersistence(auth, inMemoryPersistence).catch(() => {});
 });
@@ -121,8 +119,8 @@ const cancelUploadBtn = document.getElementById("cancel-upload-btn");
 
 let currentUser = null;
 let currentDisplayName = "";
-let selectedPeer = null; // { uid, email, displayName }
-let activeReplyTo = null; // { id, senderEmail, text }
+let selectedPeer = null;
+let activeReplyTo = null;
 let pendingForwardMessage = null;
 let unsubscribeUsers = null;
 let unsubscribeUserChats = null;
@@ -139,14 +137,15 @@ let firstUnreadMessageId = null;
 let unreadIncomingCount = 0;
 let highlightTimeout = null;
 
-// Справочник пользователей: uid -> { uid, email, displayName, lastSeenMs }
 const usersDirectory = new Map();
-// Состояние диалогов из userChats/{uid}/peers: peerUid -> { uid, email, displayName, unreadCount, lastMessageMs, lastMessagePreview, lastMessageTimeStr, lastMessageId, lastSenderId }
 const contactsState = new Map();
-// Подписки на набор текста собеседниками: peerUid -> { unsub, timer }
 const peerTypingListeners = new Map();
-// Множество peerUid, которые сейчас печатают
 const typingPeers = new Set();
+const verifiedChatDocs = new Set();
+
+function buildPrivateChatId(uid1, uid2) {
+  return [uid1, uid2].sort().join("_");
+}
 
 function getFallbackName(email) {
   if (!email) return "Пользователь";
@@ -168,6 +167,12 @@ function timestampToMs(ts) {
   if (typeof ts.toMillis === "function") return ts.toMillis();
   if (typeof ts === "number") return ts;
   return 0;
+}
+
+function formatMessageTime(timestamp) {
+  if (!timestamp || typeof timestamp.toDate !== "function") return "";
+  const date = timestamp.toDate();
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 function formatLastSeenStatus(lastSeenMs) {
@@ -196,7 +201,42 @@ function formatLastSeenStatus(lastSeenMs) {
   return { text: `был(а) в сети ${dayStr} в ${timeStr}`, isOnline: false };
 }
 
-// --- Переход к первому непрочитанному сообщению в чате ---
+// Гарантирует существование документа /chats/{chatId} с массивом members до записи в messages/typing/userChats
+async function ensurePrivateChatDocument(chatId, uidA, uidB) {
+  if (!currentUser || !uidA || !uidB || uidA === uidB) {
+    throw new Error("Некорректные участники чата");
+  }
+  if (verifiedChatDocs.has(chatId)) {
+    return chatId;
+  }
+
+  const chatRef = doc(db, "chats", chatId);
+  const snap = await getDoc(chatRef);
+  const members = [uidA, uidB];
+
+  if (!snap.exists()) {
+    await setDoc(chatRef, {
+      members,
+      type: "direct",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  } else {
+    const existingMembers = Array.isArray(snap.data()?.members) ? snap.data().members : [];
+    if (!existingMembers.includes(uidA) || !existingMembers.includes(uidB)) {
+      const mergedMembers = Array.from(new Set([...existingMembers, uidA, uidB]));
+      await updateDoc(chatRef, {
+        members: mergedMembers,
+        updatedAt: serverTimestamp()
+      });
+    }
+  }
+
+  verifiedChatDocs.add(chatId);
+  return chatId;
+}
+
+// --- Переход к первому непрочитанному сообщению ---
 function updateJumpUnreadButton() {
   if (!jumpUnreadBtn) return;
   if (!firstUnreadMessageId || unreadIncomingCount <= 0) {
@@ -260,7 +300,6 @@ if (jumpUnreadBtn) {
   jumpUnreadBtn.addEventListener("click", () => {
     const targetId = firstUnreadMessageId;
     clearJumpUnreadState();
-
     if (!targetId) return;
 
     const scrolled = scrollToMessageById(targetId);
@@ -270,7 +309,7 @@ if (jumpUnreadBtn) {
   });
 }
 
-// --- Индикатор «печатает...» в шапке и списке диалогов ---
+// --- Индикатор «печатает...» ---
 function clearTypingIdleTimer() {
   if (typingIdleTimer) {
     clearTimeout(typingIdleTimer);
@@ -289,20 +328,14 @@ function clearPeerTypingTimer(peerUid) {
 function removePeerTypingListener(peerUid) {
   const entry = peerTypingListeners.get(peerUid);
   if (!entry) return;
-  if (entry.timer) {
-    clearTimeout(entry.timer);
-  }
-  if (typeof entry.unsub === "function") {
-    entry.unsub();
-  }
+  if (entry.timer) clearTimeout(entry.timer);
+  if (typeof entry.unsub === "function") entry.unsub();
   peerTypingListeners.delete(peerUid);
   typingPeers.delete(peerUid);
 }
 
 function clearAllPeerTypingListeners() {
-  Array.from(peerTypingListeners.keys()).forEach((uid) => {
-    removePeerTypingListener(uid);
-  });
+  Array.from(peerTypingListeners.keys()).forEach((uid) => removePeerTypingListener(uid));
   typingPeers.clear();
 }
 
@@ -340,19 +373,25 @@ function attachPeerTypingListener(peerUid) {
   const peerTypingRef = doc(db, "chats", chatId, "typing", peerUid);
 
   const listenerEntry = { unsub: null, timer: null };
-  listenerEntry.unsub = onSnapshot(peerTypingRef, (snap) => {
-    if (!snap.exists()) {
-      applyPeerTypingState(peerUid, false);
-      return;
+  listenerEntry.unsub = onSnapshot(
+    peerTypingRef,
+    (snap) => {
+      if (!snap.exists()) {
+        applyPeerTypingState(peerUid, false);
+        return;
+      }
+      const data = snap.data();
+      const updatedMs = timestampToMs(data.updatedAt);
+      const ageMs = updatedMs > 0 ? Math.max(0, Date.now() - updatedMs) : 0;
+      const activeNow = data.isTyping === true && ageMs <= TYPING_STALE_MS;
+      applyPeerTypingState(peerUid, activeNow, ageMs);
+    },
+    (err) => {
+      if (err?.code !== "permission-denied") {
+        console.warn("Ошибка подписки на typing:", err);
+      }
     }
-
-    const data = snap.data();
-    const updatedMs = timestampToMs(data.updatedAt);
-    const ageMs = updatedMs > 0 ? Math.max(0, Date.now() - updatedMs) : 0;
-    const activeNow = data.isTyping === true && ageMs <= TYPING_STALE_MS;
-
-    applyPeerTypingState(peerUid, activeNow, ageMs);
-  });
+  );
 
   peerTypingListeners.set(peerUid, listenerEntry);
 }
@@ -372,21 +411,16 @@ function syncPeerTypingListeners() {
   }
 
   Array.from(peerTypingListeners.keys()).forEach((uid) => {
-    if (!targetUids.has(uid)) {
-      removePeerTypingListener(uid);
-    }
+    if (!targetUids.has(uid)) removePeerTypingListener(uid);
   });
 
-  targetUids.forEach((uid) => {
-    attachPeerTypingListener(uid);
-  });
+  targetUids.forEach((uid) => attachPeerTypingListener(uid));
 }
 
-async function setTypingState(isTyping, targetChatId = null, targetUserId = null) {
+async function setTypingState(isTyping, targetChatId = null, targetUserId = null, peerUidOverride = null) {
   const uid = targetUserId || currentUser?.uid;
-  const chatId =
-    targetChatId ||
-    (currentUser && selectedPeer ? buildPrivateChatId(currentUser.uid, selectedPeer.uid) : null);
+  const peerUid = peerUidOverride || selectedPeer?.uid || null;
+  const chatId = targetChatId || (uid && peerUid ? buildPrivateChatId(uid, peerUid) : null);
 
   if (!isTyping) {
     clearTypingIdleTimer();
@@ -404,17 +438,27 @@ async function setTypingState(isTyping, targetChatId = null, targetUserId = null
   isCurrentlyTyping = Boolean(isTyping);
 
   try {
-    await setDoc(
-      doc(db, "chats", chatId, "typing", uid),
-      {
-        uid,
-        isTyping: Boolean(isTyping),
-        updatedAt: serverTimestamp()
-      },
-      { merge: true }
-    );
+    if (isTyping && peerUid) {
+      await ensurePrivateChatDocument(chatId, uid, peerUid);
+    }
+
+    if (isTyping) {
+      await setDoc(
+        doc(db, "chats", chatId, "typing", uid),
+        {
+          uid,
+          isTyping: true,
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    } else {
+      await deleteDoc(doc(db, "chats", chatId, "typing", uid));
+    }
   } catch (err) {
-    console.warn("Не удалось обновить статус набора текста:", err);
+    if (err?.code !== "permission-denied") {
+      console.warn("Не удалось обновить статус набора текста:", err);
+    }
   }
 }
 
@@ -509,23 +553,18 @@ function renderActiveChatHeader() {
 
   const statusInfo = formatLastSeenStatus(dirEntry?.lastSeenMs || 0);
   activeChatHintEl.className = statusInfo.isOnline ? "presence-online" : "muted";
-  activeChatHintEl.textContent = email
-    ? `${statusInfo.text} • ${email}`
-    : statusInfo.text;
+  activeChatHintEl.textContent = email ? `${statusInfo.text} • ${email}` : statusInfo.text;
 }
 
 function buildMessagePreview(text, videoUrl, isMine) {
   const prefix = isMine ? "Вы: " : "";
-  if (text && videoUrl) {
-    return `${prefix}🎬 ${text}`;
-  }
-  if (videoUrl) {
-    return `${prefix}🎬 Видео`;
-  }
+  if (text && videoUrl) return `${prefix}🎬 ${text}`;
+  if (videoUrl) return `${prefix}🎬 Видео`;
   return `${prefix}${text || ""}`;
 }
 
 async function syncUserChatsAfterSend({
+  chatId,
   senderId,
   senderEmail,
   senderDisplayName,
@@ -536,37 +575,45 @@ async function syncUserChatsAfterSend({
   text,
   videoUrl
 }) {
-  const senderPeerRef = doc(db, "userChats", senderId, "peers", recipientId);
-  const recipientPeerRef = doc(db, "userChats", recipientId, "peers", senderId);
+  await ensurePrivateChatDocument(chatId, senderId, recipientId);
+
+  const senderChatRef = doc(db, "userChats", senderId, "chats", chatId);
+  const recipientChatRef = doc(db, "userChats", recipientId, "chats", chatId);
 
   const senderPreview = buildMessagePreview(text, videoUrl, true);
   const recipientPreview = buildMessagePreview(text, videoUrl, false);
 
   await Promise.all([
     setDoc(
-      senderPeerRef,
+      senderChatRef,
       {
+        chatId,
         peerUid: recipientId,
         peerEmail: recipientEmail || "",
         peerDisplayName: recipientDisplayName || "",
         lastMessageId: messageId,
         lastSenderId: senderId,
+        lastMessage: senderPreview,
         lastMessagePreview: senderPreview,
         lastMessageAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
         unreadCount: 0
       },
       { merge: true }
     ),
     setDoc(
-      recipientPeerRef,
+      recipientChatRef,
       {
+        chatId,
         peerUid: senderId,
         peerEmail: senderEmail || "",
         peerDisplayName: senderDisplayName || "",
         lastMessageId: messageId,
         lastSenderId: senderId,
+        lastMessage: recipientPreview,
         lastMessagePreview: recipientPreview,
         lastMessageAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
         unreadCount: increment(1)
       },
       { merge: true }
@@ -579,10 +626,15 @@ async function resetPeerUnreadCount(peerUid) {
   const entry = contactsState.get(peerUid);
   if (!entry || entry.unreadCount === 0) return;
 
+  const chatId = entry.chatId || buildPrivateChatId(currentUser.uid, peerUid);
+
   try {
     await setDoc(
-      doc(db, "userChats", currentUser.uid, "peers", peerUid),
-      { unreadCount: 0 },
+      doc(db, "userChats", currentUser.uid, "chats", chatId),
+      {
+        unreadCount: 0,
+        updatedAt: serverTimestamp()
+      },
       { merge: true }
     );
   } catch (err) {
@@ -598,9 +650,10 @@ async function deletePeerConversation(peer, buttonEl) {
   }
 
   if (buttonEl) buttonEl.disabled = true;
+  const chatId = peer.chatId || buildPrivateChatId(currentUser.uid, peer.uid);
 
   try {
-    await deleteDoc(doc(db, "userChats", currentUser.uid, "peers", peer.uid));
+    await deleteDoc(doc(db, "userChats", currentUser.uid, "chats", chatId));
     contactsState.delete(peer.uid);
 
     if (selectedPeer?.uid === peer.uid) {
@@ -615,32 +668,27 @@ async function deletePeerConversation(peer, buttonEl) {
   }
 }
 
-// --- Пересылка сообщения другому собеседнику ---
+// --- Пересылка сообщения ---
 function closeForwardModal() {
   pendingForwardMessage = null;
-  if (forwardModal) {
-    forwardModal.classList.add("hidden");
-  }
-  if (forwardContactsList) {
-    forwardContactsList.innerHTML = "";
-  }
+  if (forwardModal) forwardModal.classList.add("hidden");
+  if (forwardContactsList) forwardContactsList.innerHTML = "";
 }
 
 async function forwardMessageToPeer(targetPeer, rowBtn) {
   if (!currentUser || !pendingForwardMessage || !targetPeer?.uid) return;
-
   if (rowBtn) rowBtn.disabled = true;
 
   try {
     const source = pendingForwardMessage;
     const chatId = buildPrivateChatId(currentUser.uid, targetPeer.uid);
+    await ensurePrivateChatDocument(chatId, currentUser.uid, targetPeer.uid);
 
     const originalSenderName =
       source.forwardedFrom?.senderDisplayName ||
       source.senderDisplayName ||
       getFallbackName(source.senderEmail || "");
-    const originalSenderEmail =
-      source.forwardedFrom?.senderEmail || source.senderEmail || "";
+    const originalSenderEmail = source.forwardedFrom?.senderEmail || source.senderEmail || "";
 
     const createdDoc = await addDoc(collection(db, "chats", chatId, "messages"), {
       senderId: currentUser.uid,
@@ -664,6 +712,7 @@ async function forwardMessageToPeer(targetPeer, rowBtn) {
     });
 
     await syncUserChatsAfterSend({
+      chatId,
       senderId: currentUser.uid,
       senderEmail: currentUser.email,
       senderDisplayName: currentDisplayName,
@@ -723,28 +772,19 @@ function openForwardModal(msgData) {
 }
 
 if (closeForwardModalBtn) {
-  closeForwardModalBtn.addEventListener("click", () => {
-    closeForwardModal();
-  });
+  closeForwardModalBtn.addEventListener("click", closeForwardModal);
 }
-
 if (forwardModal) {
   forwardModal.addEventListener("click", (e) => {
-    if (e.target === forwardModal) {
-      closeForwardModal();
-    }
+    if (e.target === forwardModal) closeForwardModal();
   });
 }
 
-// --- Ответ на сообщение (цитирование) ---
+// --- Ответ на сообщение ---
 function buildQuoteSnippet(msgData) {
   const raw = (msgData.text || "").trim();
-  if (raw) {
-    return raw.slice(0, MAX_QUOTE_TEXT_LENGTH);
-  }
-  if (msgData.videoUrl) {
-    return "🎬 Видео";
-  }
+  if (raw) return raw.slice(0, MAX_QUOTE_TEXT_LENGTH);
+  if (msgData.videoUrl) return "🎬 Видео";
   return "Сообщение";
 }
 
@@ -756,10 +796,7 @@ function clearReplyTarget() {
 }
 
 function setReplyTarget(messageId, msgData) {
-  const authorLabel = formatNameWithEmail(
-    msgData.senderDisplayName || "",
-    msgData.senderEmail || ""
-  );
+  const authorLabel = formatNameWithEmail(msgData.senderDisplayName || "", msgData.senderEmail || "");
   const quoteText = buildQuoteSnippet(msgData);
 
   activeReplyTo = {
@@ -775,12 +812,10 @@ function setReplyTarget(messageId, msgData) {
 }
 
 if (cancelReplyBtn) {
-  cancelReplyBtn.addEventListener("click", () => {
-    clearReplyTarget();
-  });
+  cancelReplyBtn.addEventListener("click", clearReplyTarget);
 }
 
-// --- Предпросмотр выбранного видео до отправки ---
+// --- Предпросмотр видео ---
 function clearSelectedVideo() {
   videoFileInput.value = "";
   selectedFileNameEl.textContent = "";
@@ -796,13 +831,8 @@ function clearSelectedVideo() {
     previewObjectUrl = null;
   }
 
-  if (videoPreviewTitle) {
-    videoPreviewTitle.textContent = "";
-  }
-
-  if (videoPreviewBox) {
-    videoPreviewBox.classList.add("hidden");
-  }
+  if (videoPreviewTitle) videoPreviewTitle.textContent = "";
+  if (videoPreviewBox) videoPreviewBox.classList.add("hidden");
 }
 
 function showVideoPreview(file) {
@@ -822,17 +852,14 @@ function showVideoPreview(file) {
 }
 
 if (clearVideoBtn) {
-  clearVideoBtn.addEventListener("click", () => {
-    clearSelectedVideo();
-  });
+  clearVideoBtn.addEventListener("click", clearSelectedVideo);
 }
 
-// --- Telegram WebApp SDK: разворачивание, тема и BackButton ---
+// --- Telegram WebApp SDK ---
 const tg = window.Telegram?.WebApp || null;
 
 function applyTelegramTheme() {
   if (!tg) return;
-
   const isLight = tg.colorScheme === "light";
   const tp = tg.themeParams || {};
   const root = document.documentElement.style;
@@ -858,34 +885,21 @@ function applyTelegramTheme() {
   document.body.dataset.tgTheme = tg.colorScheme || "dark";
 
   try {
-    if (typeof tg.setHeaderColor === "function") {
-      tg.setHeaderColor(secondaryBg);
-    }
-    if (typeof tg.setBackgroundColor === "function") {
-      tg.setBackgroundColor(bgColor);
-    }
-  } catch (_) {
-    // Игнорируем, если метод не поддерживается текущей версией клиента
-  }
+    if (typeof tg.setHeaderColor === "function") tg.setHeaderColor(secondaryBg);
+    if (typeof tg.setBackgroundColor === "function") tg.setBackgroundColor(bgColor);
+  } catch (_) {}
 }
 
 function requestExpandMiniApp() {
   if (!tg) return;
   try {
-    if (typeof tg.expand === "function") {
-      tg.expand();
-    }
-    if (typeof tg.requestFullscreen === "function") {
-      tg.requestFullscreen();
-    }
-  } catch (_) {
-    // Игнорируем, если полноэкранный режим недоступен в текущем окружении
-  }
+    if (typeof tg.expand === "function") tg.expand();
+    if (typeof tg.requestFullscreen === "function") tg.requestFullscreen();
+  } catch (_) {}
 }
 
 function syncMobileViewAndBackButton() {
   const isChatOpen = Boolean(currentUser && selectedPeer);
-
   chatScreen.classList.toggle("mobile-view-chat", isChatOpen);
   chatScreen.classList.toggle("mobile-view-contacts", !isChatOpen);
 
@@ -895,14 +909,9 @@ function syncMobileViewAndBackButton() {
 
   if (tg?.BackButton) {
     try {
-      if (isChatOpen) {
-        tg.BackButton.show();
-      } else {
-        tg.BackButton.hide();
-      }
-    } catch (_) {
-      // Игнорируем, если BackButton недоступна
-    }
+      if (isChatOpen) tg.BackButton.show();
+      else tg.BackButton.hide();
+    } catch (_) {}
   }
 }
 
@@ -910,9 +919,10 @@ function closePrivateChat() {
   const prevChatId =
     currentUser && selectedPeer ? buildPrivateChatId(currentUser.uid, selectedPeer.uid) : null;
   const prevUid = currentUser?.uid || null;
+  const prevPeerUid = selectedPeer?.uid || null;
 
   if (prevChatId && prevUid && isCurrentlyTyping) {
-    setTypingState(false, prevChatId, prevUid);
+    setTypingState(false, prevChatId, prevUid, prevPeerUid);
   } else {
     clearTypingIdleTimer();
     isCurrentlyTyping = false;
@@ -939,7 +949,6 @@ function closePrivateChat() {
 
 function initTelegramWebApp() {
   if (!tg) return;
-
   tg.ready();
   applyTelegramTheme();
   requestExpandMiniApp();
@@ -947,16 +956,12 @@ function initTelegramWebApp() {
 
   if (fullscreenBtn) {
     fullscreenBtn.classList.remove("hidden");
-    fullscreenBtn.addEventListener("click", () => {
-      requestExpandMiniApp();
-    });
+    fullscreenBtn.addEventListener("click", requestExpandMiniApp);
   }
 
   if (tg.BackButton && typeof tg.BackButton.onClick === "function") {
     tg.BackButton.onClick(() => {
-      if (selectedPeer) {
-        closePrivateChat();
-      }
+      if (selectedPeer) closePrivateChat();
     });
   }
 
@@ -966,28 +971,19 @@ function initTelegramWebApp() {
 }
 
 if (mobileBackBtn) {
-  mobileBackBtn.addEventListener("click", () => {
-    closePrivateChat();
-  });
+  mobileBackBtn.addEventListener("click", closePrivateChat);
 }
 
-window.addEventListener("resize", () => {
-  syncMobileViewAndBackButton();
-});
-
+window.addEventListener("resize", syncMobileViewAndBackButton);
 initTelegramWebApp();
 
-function buildPrivateChatId(uid1, uid2) {
-  return [uid1, uid2].sort().join("_");
-}
-
-function formatMessageTime(timestamp) {
+function formatMessageTimeFromTimestamp(timestamp) {
   if (!timestamp || typeof timestamp.toDate !== "function") return "";
   const date = timestamp.toDate();
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-// --- Редактирование отображаемого имени ---
+// --- Редактирование имени ---
 if (editNameBtn && profileNameForm && displayNameInput) {
   editNameBtn.addEventListener("click", () => {
     if (!currentUser) return;
@@ -1029,7 +1025,7 @@ if (editNameBtn && profileNameForm && displayNameInput) {
   });
 }
 
-// --- Уведомления (браузер + звук) ---
+// --- Уведомления ---
 function updateNotifyButtonState() {
   if (!("Notification" in window)) {
     notifyBtn.textContent = "Уведомления недоступны";
@@ -1089,9 +1085,7 @@ function playNotificationSound() {
     gain.connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + 0.19);
-  } catch (_) {
-    // Игнорируем блокировку автовоспроизведения звука до клика пользователя
-  }
+  } catch (_) {}
 }
 
 function triggerIncomingPeerNotification(peerEntry) {
@@ -1150,12 +1144,10 @@ function hideUploadProgress() {
 }
 
 cancelUploadBtn.addEventListener("click", () => {
-  if (activeUploadTask) {
-    activeUploadTask.cancel();
-  }
+  if (activeUploadTask) activeUploadTask.cancel();
 });
 
-// --- Регистрация, вход и сброс пароля ---
+// --- Авторизация ---
 function clearAuthMessages() {
   authError.textContent = "";
   authStatus.textContent = "";
@@ -1261,6 +1253,7 @@ function clearContactSubscriptions() {
   clearAllPeerTypingListeners();
   usersDirectory.clear();
   contactsState.clear();
+  verifiedChatDocs.clear();
   userChatsInitialized = false;
 }
 
@@ -1288,9 +1281,7 @@ onAuthStateChanged(auth, async (user) => {
     clearAllPeerTypingListeners();
     clearJumpUnreadState();
 
-    if (activeUploadTask) {
-      activeUploadTask.cancel();
-    }
+    if (activeUploadTask) activeUploadTask.cancel();
     hideUploadProgress();
     clearSelectedVideo();
     clearReplyTarget();
@@ -1298,17 +1289,13 @@ onAuthStateChanged(auth, async (user) => {
     clearContactSubscriptions();
     unreadOnlyFilter = false;
     updateUnreadFilterButton();
-    if (contactFilterInput) {
-      contactFilterInput.value = "";
-    }
+    if (contactFilterInput) contactFilterInput.value = "";
 
     currentUser = null;
     currentDisplayName = "";
     selectedPeer = null;
 
-    if (profileNameForm) {
-      profileNameForm.classList.add("hidden");
-    }
+    if (profileNameForm) profileNameForm.classList.add("hidden");
 
     if (unsubscribeMessages) {
       unsubscribeMessages();
@@ -1324,33 +1311,28 @@ onAuthStateChanged(auth, async (user) => {
   }
 });
 
-// --- Быстрый фильтр по имени, e-mail и непрочитанным ---
+// --- Фильтр контактов ---
 if (contactFilterInput) {
-  contactFilterInput.addEventListener("input", () => {
-    renderContactsList();
-  });
+  contactFilterInput.addEventListener("input", renderContactsList);
 }
 
 if (unreadFilterBtn) {
   unreadFilterBtn.addEventListener("click", () => {
     unreadOnlyFilter = !unreadOnlyFilter;
     updateUnreadFilterButton();
-    if (currentUser) {
-      subscribeToUserChats();
-    }
+    if (currentUser) subscribeToUserChats();
   });
 }
 
-// --- Контакты только из userChats/{uid}/peers/{peerUid} ---
 function buildMergedContactsList() {
   const result = [];
-
   contactsState.forEach((c, uid) => {
     if (uid === currentUser?.uid) return;
     const dir = usersDirectory.get(uid);
 
     result.push({
       uid,
+      chatId: c.chatId,
       email: dir?.email || c.email || "",
       displayName: dir?.displayName || c.displayName || "",
       lastSeenMs: dir?.lastSeenMs || 0,
@@ -1363,7 +1345,6 @@ function buildMergedContactsList() {
       lastSenderId: c.lastSenderId
     });
   });
-
   return result;
 }
 
@@ -1386,11 +1367,8 @@ function renderContactsList() {
 
   if (peers.length === 0) {
     let emptyMsg = "Список диалогов пуст. Найдите пользователя по e-mail ниже.";
-    if (filterQuery) {
-      emptyMsg = "Совпадений среди диалогов не найдено";
-    } else if (unreadOnlyFilter) {
-      emptyMsg = "Нет диалогов с непрочитанными сообщениями";
-    }
+    if (filterQuery) emptyMsg = "Совпадений среди диалогов не найдено";
+    else if (unreadOnlyFilter) emptyMsg = "Нет диалогов с непрочитанными сообщениями";
     contactsListEl.innerHTML = `<div class="muted" style="padding: 12px 16px;">${emptyMsg}</div>`;
     return;
   }
@@ -1417,7 +1395,6 @@ function renderContactsList() {
     const label = document.createElement("div");
     label.className = "contact-email";
     label.textContent = effectiveName;
-
     topRow.appendChild(label);
 
     if (peer.lastMessageTimeStr) {
@@ -1465,9 +1442,7 @@ function renderContactsList() {
     }
 
     info.appendChild(topRow);
-    if (peer.email) {
-      info.appendChild(subEmailEl);
-    }
+    if (peer.email) info.appendChild(subEmailEl);
     info.appendChild(bottomRow);
 
     item.appendChild(avatar);
@@ -1481,7 +1456,7 @@ function renderContactsList() {
 }
 
 function buildUserChatsQuery(uid) {
-  const userChatsRef = collection(db, "userChats", uid, "peers");
+  const userChatsRef = collection(db, "userChats", uid, "chats");
   if (unreadOnlyFilter) {
     return query(
       userChatsRef,
@@ -1509,18 +1484,27 @@ function subscribeToUserChats() {
 
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
-        const peerUid = data.peerUid || docSnap.id;
+        const chatId = data.chatId || docSnap.id;
+        let peerUid = data.peerUid || "";
+        if (!peerUid && Array.isArray(data.members)) {
+          peerUid = data.members.find((m) => m !== currentUser.uid) || "";
+        }
+        if (!peerUid && chatId.includes("_")) {
+          const parts = chatId.split("_");
+          peerUid = parts[0] === currentUser.uid ? parts[1] : parts[0];
+        }
         if (!peerUid || peerUid === currentUser.uid) return;
 
         const ts = data.lastMessageAt;
         const entry = {
           uid: peerUid,
+          chatId,
           email: data.peerEmail || "",
           displayName: data.peerDisplayName || "",
           unreadCount: typeof data.unreadCount === "number" ? data.unreadCount : 0,
           lastMessageMs: timestampToMs(ts),
-          lastMessagePreview: data.lastMessagePreview || "Нет сообщений",
-          lastMessageTimeStr: formatMessageTime(ts),
+          lastMessagePreview: data.lastMessagePreview || data.lastMessage || "Нет сообщений",
+          lastMessageTimeStr: formatMessageTimeFromTimestamp(ts),
           lastMessageId: data.lastMessageId || "",
           lastSenderId: data.lastSenderId || ""
         };
@@ -1541,9 +1525,7 @@ function subscribeToUserChats() {
       userChatsInitialized = true;
       syncPeerTypingListeners();
       renderContactsList();
-      if (selectedPeer) {
-        renderActiveChatHeader();
-      }
+      if (selectedPeer) renderActiveChatHeader();
     },
     (err) => {
       console.error("Ошибка запроса userChats:", err);
@@ -1583,20 +1565,18 @@ function subscribeToContacts() {
     });
 
     renderContactsList();
-    if (selectedPeer) {
-      renderActiveChatHeader();
-    }
+    if (selectedPeer) renderActiveChatHeader();
   });
 
   subscribeToUserChats();
 }
 
-// --- Поиск и личный чат ---
+// --- Поиск пользователя ---
 findEmailForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   searchStatusEl.textContent = "";
   const targetEmail = searchEmailInput.value.trim().toLowerCase();
-  if (!targetEmail) return;
+  if (!targetEmail || !currentUser) return;
 
   if (targetEmail === (currentUser.email || "").toLowerCase()) {
     searchStatusEl.textContent = "Это ваш собственный e-mail.";
@@ -1682,17 +1662,21 @@ async function deleteOwnMessage(chatId, messageId, msgData, buttonEl) {
 }
 
 async function markIncomingMessagesAsRead(chatId, snapshot) {
+  if (!currentUser) return;
   const updates = [];
 
   snapshot.forEach((docSnap) => {
     const msg = docSnap.data();
-    if (msg.recipientId === currentUser.uid && msg.read !== true) {
+    const isForMe = msg.recipientId === currentUser.uid || msg.senderId !== currentUser.uid;
+    if (isForMe && msg.read !== true) {
       updates.push(
         updateDoc(doc(db, "chats", chatId, "messages", docSnap.id), {
           read: true,
           readAt: serverTimestamp()
         }).catch((err) => {
-          console.warn("Не удалось обновить статус прочтения:", err);
+          if (err?.code !== "permission-denied") {
+            console.warn("Не удалось обновить статус прочтения:", err);
+          }
         })
       );
     }
@@ -1714,12 +1698,14 @@ function getSenderLabelForMessage(msg, isMine) {
 }
 
 function openPrivateChat(peer) {
-  const prevChatId =
-    currentUser && selectedPeer ? buildPrivateChatId(currentUser.uid, selectedPeer.uid) : null;
-  const prevUid = currentUser?.uid || null;
+  if (!currentUser || !peer?.uid) return;
 
-  if (selectedPeer && selectedPeer.uid !== peer.uid && prevChatId && prevUid && isCurrentlyTyping) {
-    setTypingState(false, prevChatId, prevUid);
+  const prevChatId = selectedPeer ? buildPrivateChatId(currentUser.uid, selectedPeer.uid) : null;
+  const prevUid = currentUser.uid;
+  const prevPeerUid = selectedPeer?.uid || null;
+
+  if (selectedPeer && selectedPeer.uid !== peer.uid && prevChatId && isCurrentlyTyping) {
+    setTypingState(false, prevChatId, prevUid, prevPeerUid);
   }
 
   if (selectedPeer?.uid !== peer.uid) {
@@ -1743,160 +1729,166 @@ function openPrivateChat(peer) {
   const messagesRef = collection(db, "chats", chatId, "messages");
   const q = query(messagesRef, orderBy("createdAt", "asc"));
 
-  unsubscribeMessages = onSnapshot(q, async (snapshot) => {
-    const { firstId, count } = inspectUnreadIncomingMessages(snapshot);
-    if (firstId && count > 0) {
-      firstUnreadMessageId = firstId;
-      unreadIncomingCount = count;
-      updateJumpUnreadButton();
-    }
-
-    await markIncomingMessagesAsRead(chatId, snapshot);
-    await resetPeerUnreadCount(peer.uid);
-
-    messagesEl.innerHTML = "";
-
-    if (snapshot.empty) {
-      messagesEl.innerHTML = `<div class="empty-state">Сообщений пока нет. Напишите первым!</div>`;
-      return;
-    }
-
-    snapshot.forEach((docSnap) => {
-      const msg = docSnap.data();
-      const isMine = msg.senderId === currentUser.uid;
-
-      const div = document.createElement("div");
-      div.className = `msg ${isMine ? "mine" : ""}`;
-      div.dataset.msgId = docSnap.id;
-
-      const topBar = document.createElement("div");
-      topBar.className = "msg-top";
-
-      const authorEl = document.createElement("span");
-      authorEl.className = "msg-author";
-      authorEl.textContent = getSenderLabelForMessage(msg, isMine);
-      topBar.appendChild(authorEl);
-
-      const actions = document.createElement("div");
-      actions.className = "msg-actions";
-
-      const replyBtn = document.createElement("button");
-      replyBtn.type = "button";
-      replyBtn.className = "msg-reply-btn";
-      replyBtn.textContent = "Ответить";
-      replyBtn.addEventListener("click", () => setReplyTarget(docSnap.id, msg));
-      actions.appendChild(replyBtn);
-
-      const forwardBtn = document.createElement("button");
-      forwardBtn.type = "button";
-      forwardBtn.className = "msg-forward-btn";
-      forwardBtn.textContent = "Переслать";
-      forwardBtn.addEventListener("click", () => openForwardModal(msg));
-      actions.appendChild(forwardBtn);
-
-      if (isMine) {
-        const editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "msg-edit-btn";
-        editBtn.textContent = "Изменить";
-        editBtn.addEventListener("click", () =>
-          editOwnMessage(chatId, docSnap.id, msg, editBtn)
-        );
-
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "msg-delete-btn";
-        delBtn.textContent = "Удалить";
-        delBtn.addEventListener("click", () =>
-          deleteOwnMessage(chatId, docSnap.id, msg, delBtn)
-        );
-
-        actions.appendChild(editBtn);
-        actions.appendChild(delBtn);
+  unsubscribeMessages = onSnapshot(
+    q,
+    async (snapshot) => {
+      const { firstId, count } = inspectUnreadIncomingMessages(snapshot);
+      if (firstId && count > 0) {
+        firstUnreadMessageId = firstId;
+        unreadIncomingCount = count;
+        updateJumpUnreadButton();
       }
 
-      topBar.appendChild(actions);
-      div.appendChild(topBar);
+      await markIncomingMessagesAsRead(chatId, snapshot);
+      await resetPeerUnreadCount(peer.uid);
 
-      if (msg.forwardedFrom && (msg.forwardedFrom.senderDisplayName || msg.forwardedFrom.senderEmail)) {
-        const fwdEl = document.createElement("div");
-        fwdEl.className = "msg-forwarded";
-        fwdEl.textContent = `Переслано от ${formatNameWithEmail(
-          msg.forwardedFrom.senderDisplayName || "",
-          msg.forwardedFrom.senderEmail || ""
-        )}`;
-        div.appendChild(fwdEl);
+      messagesEl.innerHTML = "";
+
+      if (snapshot.empty) {
+        messagesEl.innerHTML = `<div class="empty-state">Сообщений пока нет. Напишите первым!</div>`;
+        return;
       }
 
-      if (msg.replyTo && (msg.replyTo.senderEmail || msg.replyTo.text)) {
-        const quoteDiv = document.createElement("div");
-        quoteDiv.className = "msg-quote";
+      snapshot.forEach((docSnap) => {
+        const msg = docSnap.data();
+        const isMine = msg.senderId === currentUser.uid;
 
-        if (msg.replyTo.senderEmail) {
-          const quoteAuthor = document.createElement("div");
-          quoteAuthor.className = "msg-quote-author";
-          quoteAuthor.textContent = msg.replyTo.senderEmail;
-          quoteDiv.appendChild(quoteAuthor);
+        const div = document.createElement("div");
+        div.className = `msg ${isMine ? "mine" : ""}`;
+        div.dataset.msgId = docSnap.id;
+
+        const topBar = document.createElement("div");
+        topBar.className = "msg-top";
+
+        const authorEl = document.createElement("span");
+        authorEl.className = "msg-author";
+        authorEl.textContent = getSenderLabelForMessage(msg, isMine);
+        topBar.appendChild(authorEl);
+
+        const actions = document.createElement("div");
+        actions.className = "msg-actions";
+
+        const replyBtn = document.createElement("button");
+        replyBtn.type = "button";
+        replyBtn.className = "msg-reply-btn";
+        replyBtn.textContent = "Ответить";
+        replyBtn.addEventListener("click", () => setReplyTarget(docSnap.id, msg));
+        actions.appendChild(replyBtn);
+
+        const forwardBtn = document.createElement("button");
+        forwardBtn.type = "button";
+        forwardBtn.className = "msg-forward-btn";
+        forwardBtn.textContent = "Переслать";
+        forwardBtn.addEventListener("click", () => openForwardModal(msg));
+        actions.appendChild(forwardBtn);
+
+        if (isMine) {
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "msg-edit-btn";
+          editBtn.textContent = "Изменить";
+          editBtn.addEventListener("click", () => editOwnMessage(chatId, docSnap.id, msg, editBtn));
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "msg-delete-btn";
+          delBtn.textContent = "Удалить";
+          delBtn.addEventListener("click", () => deleteOwnMessage(chatId, docSnap.id, msg, delBtn));
+
+          actions.appendChild(editBtn);
+          actions.appendChild(delBtn);
         }
 
-        if (msg.replyTo.text) {
-          const quoteText = document.createElement("div");
-          quoteText.className = "msg-quote-text";
-          quoteText.textContent = msg.replyTo.text;
-          quoteDiv.appendChild(quoteText);
+        topBar.appendChild(actions);
+        div.appendChild(topBar);
+
+        if (msg.forwardedFrom && (msg.forwardedFrom.senderDisplayName || msg.forwardedFrom.senderEmail)) {
+          const fwdEl = document.createElement("div");
+          fwdEl.className = "msg-forwarded";
+          fwdEl.textContent = `Переслано от ${formatNameWithEmail(
+            msg.forwardedFrom.senderDisplayName || "",
+            msg.forwardedFrom.senderEmail || ""
+          )}`;
+          div.appendChild(fwdEl);
         }
 
-        div.appendChild(quoteDiv);
-      }
+        if (msg.replyTo && (msg.replyTo.senderEmail || msg.replyTo.text)) {
+          const quoteDiv = document.createElement("div");
+          quoteDiv.className = "msg-quote";
 
-      if (msg.text) {
-        const textDiv = document.createElement("div");
-        textDiv.className = "msg-text";
-        textDiv.textContent = msg.text;
-        div.appendChild(textDiv);
-      }
+          if (msg.replyTo.senderEmail) {
+            const quoteAuthor = document.createElement("div");
+            quoteAuthor.className = "msg-quote-author";
+            quoteAuthor.textContent = msg.replyTo.senderEmail;
+            quoteDiv.appendChild(quoteAuthor);
+          }
 
-      if (msg.videoUrl) {
-        const video = document.createElement("video");
-        video.src = msg.videoUrl;
-        video.controls = true;
-        div.appendChild(video);
-      }
+          if (msg.replyTo.text) {
+            const quoteText = document.createElement("div");
+            quoteText.className = "msg-quote-text";
+            quoteText.textContent = msg.replyTo.text;
+            quoteDiv.appendChild(quoteText);
+          }
 
-      if (isMine) {
-        const footer = document.createElement("div");
-        footer.className = "msg-footer";
+          div.appendChild(quoteDiv);
+        }
 
-        if (msg.edited === true) {
+        if (msg.text) {
+          const textDiv = document.createElement("div");
+          textDiv.className = "msg-text";
+          textDiv.textContent = msg.text;
+          div.appendChild(textDiv);
+        }
+
+        if (msg.videoUrl) {
+          const video = document.createElement("video");
+          video.src = msg.videoUrl;
+          video.controls = true;
+          div.appendChild(video);
+        }
+
+        if (isMine) {
+          const footer = document.createElement("div");
+          footer.className = "msg-footer";
+
+          if (msg.edited === true) {
+            const editedSpan = document.createElement("span");
+            editedSpan.className = "msg-edited";
+            editedSpan.textContent = "изменено";
+            footer.appendChild(editedSpan);
+          }
+
+          const statusSpan = document.createElement("span");
+          const isRead = msg.read === true;
+          statusSpan.className = `msg-status ${isRead ? "read" : "sent"}`;
+          statusSpan.textContent = isRead ? "✓✓ Прочитано" : "✓ Отправлено";
+
+          footer.appendChild(statusSpan);
+          div.appendChild(footer);
+        } else if (msg.edited === true) {
+          const footer = document.createElement("div");
+          footer.className = "msg-footer";
+
           const editedSpan = document.createElement("span");
           editedSpan.className = "msg-edited";
           editedSpan.textContent = "изменено";
           footer.appendChild(editedSpan);
+          div.appendChild(footer);
         }
 
-        const statusSpan = document.createElement("span");
-        const isRead = msg.read === true;
-        statusSpan.className = `msg-status ${isRead ? "read" : "sent"}`;
-        statusSpan.textContent = isRead ? "✓✓ Прочитано" : "✓ Отправлено";
+        messagesEl.appendChild(div);
+      });
 
-        footer.appendChild(statusSpan);
-        div.appendChild(footer);
-      } else if (msg.edited === true) {
-        const footer = document.createElement("div");
-        footer.className = "msg-footer";
-
-        const editedSpan = document.createElement("span");
-        editedSpan.className = "msg-edited";
-        editedSpan.textContent = "изменено";
-        footer.appendChild(editedSpan);
-        div.appendChild(footer);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    },
+    (err) => {
+      if (err?.code === "permission-denied") {
+        messagesEl.innerHTML = `<div class="empty-state">Нет прав для чтения сообщений этого чата. Проверьте правила Firestore.</div>`;
+      } else {
+        console.error("Ошибка загрузки сообщений:", err);
       }
-
-      messagesEl.appendChild(div);
-    });
-
-    messagesEl.scrollTop = messagesEl.scrollHeight;
-  });
+    }
+  );
 }
 
 function setComposerEnabled(enabled) {
@@ -1904,12 +1896,8 @@ function setComposerEnabled(enabled) {
   msgTextInput.disabled = !enabled;
   videoFileInput.disabled = !enabled;
   sendBtn.disabled = !enabled;
-  if (clearVideoBtn) {
-    clearVideoBtn.disabled = !enabled;
-  }
-  if (cancelReplyBtn) {
-    cancelReplyBtn.disabled = !enabled;
-  }
+  if (clearVideoBtn) clearVideoBtn.disabled = !enabled;
+  if (cancelReplyBtn) cancelReplyBtn.disabled = !enabled;
 }
 
 msgTextInput.addEventListener("input", () => {
@@ -1924,9 +1912,7 @@ msgTextInput.addEventListener("input", () => {
 });
 
 msgTextInput.addEventListener("blur", () => {
-  if (isCurrentlyTyping) {
-    setTypingState(false);
-  }
+  if (isCurrentlyTyping) setTypingState(false);
 });
 
 videoFileInput.addEventListener("change", () => {
@@ -2001,7 +1987,8 @@ msgForm.addEventListener("submit", async (e) => {
 
   try {
     const chatId = buildPrivateChatId(currentUser.uid, selectedPeer.uid);
-    await setTypingState(false, chatId, currentUser.uid);
+    await ensurePrivateChatDocument(chatId, currentUser.uid, selectedPeer.uid);
+    await setTypingState(false, chatId, currentUser.uid, selectedPeer.uid);
 
     let videoUrl = null;
     let videoStoragePath = null;
@@ -2039,6 +2026,7 @@ msgForm.addEventListener("submit", async (e) => {
     });
 
     await syncUserChatsAfterSend({
+      chatId,
       senderId: currentUser.uid,
       senderEmail: currentUser.email,
       senderDisplayName: currentDisplayName,
