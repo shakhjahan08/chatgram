@@ -1,0 +1,29 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "peers",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "lastMessageAt",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "peers",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "unreadCount",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "lastMessageAt",
+          "order": "DESCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

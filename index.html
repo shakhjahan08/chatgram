@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chatgram — Личные чаты</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="auth-screen" class="auth-wrapper">
+    <div class="auth-card">
+      <h1>Chatgram</h1>
+      <p class="subtitle">Вход или регистрация по e-mail</p>
+
+      <input id="email" type="email" placeholder="E-mail" autocomplete="email" />
+      <input id="password" type="password" placeholder="Пароль (мин. 6 символов)" autocomplete="current-password" />
+
+      <div class="auth-actions">
+        <button id="login-btn" type="button">Войти</button>
+        <button id="register-btn" type="button" class="secondary">Регистрация</button>
+      </div>
+
+      <button id="reset-password-btn" type="button" class="link-btn">Забыли пароль? Сбросить</button>
+
+      <p id="auth-status" class="status-msg"></p>
+      <p id="auth-error" class="error-msg"></p>
+    </div>
+  </div>
+
+  <div id="chat-screen" class="chat-layout hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="me-box">
+          <div id="me-email" class="me-email"></div>
+          <button id="edit-name-btn" type="button" class="secondary small-btn">Имя</button>
+          <button id="fullscreen-btn" type="button" class="secondary small-btn hidden">На весь экран</button>
+          <button id="notify-btn" type="button" class="secondary small-btn">Уведомления</button>
+          <button id="logout-btn" type="button" class="secondary small-btn">Выйти</button>
+        </div>
+
+        <form id="profile-name-form" class="profile-name-form hidden">
+          <input
+            id="display-name-input"
+            type="text"
+            maxlength="60"
+            placeholder="Ваше отображаемое имя"
+            autocomplete="nickname"
+          />
+          <button type="submit" class="small-btn">Сохранить</button>
+        </form>
+
+        <form id="find-email-form" class="find-form">
+          <input
+            id="search-email-input"
+            type="email"
+            placeholder="Найти пользователя по e-mail..."
+            required
+          />
+          <button type="submit">Чат</button>
+        </form>
+        <p id="search-status" class="muted small-status"></p>
+      </div>
+
+      <div class="contact-filter-box">
+        <input
+          id="contact-filter-input"
+          type="search"
+          placeholder="Фильтр по имени или e-mail..."
+          autocomplete="off"
+        />
+        <button
+          id="unread-filter-btn"
+          type="button"
+          class="secondary filter-unread-btn"
+          aria-pressed="false"
+        >
+          Непрочитанные
+        </button>
+      </div>
+
+      <div class="sidebar-title">Диалоги</div>
+      <div id="contacts-list" class="contacts-list"></div>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <div class="chat-header-left">
+          <button id="mobile-back-btn" type="button" class="secondary small-btn mobile-back-btn hidden">← Назад</button>
+          <div class="chat-header-titles">
+            <div id="active-chat-email" class="active-peer">Выберите собеседника</div>
+            <div id="active-chat-hint" class="muted">Выберите диалог слева или найдите пользователя по e-mail</div>
+          </div>
+        </div>
+        <button
+          id="jump-unread-btn"
+          type="button"
+          class="secondary jump-unread-btn hidden"
+          title="Перейти к первому непрочитанному сообщению"
+        >
+          ↓ Непрочитанные
+        </button>
+      </header>
+
+      <div id="messages" class="messages">
+        <div class="empty-state">Выберите диалог слева или найдите пользователя по e-mail, чтобы начать переписку.</div>
+      </div>
+
+      <div id="upload-progress-box" class="upload-progress-box hidden">
+        <div class="upload-progress-meta">
+          <span id="upload-status-text">Загрузка видео...</span>
+          <span id="upload-percent-text">0%</span>
+        </div>
+        <div class="upload-progress-track">
+          <div id="upload-progress-bar" class="upload-progress-fill"></div>
+        </div>
+        <button id="cancel-upload-btn" type="button" class="secondary small-btn">Отмена</button>
+      </div>
+
+      <div id="video-preview-box" class="video-preview-box hidden">
+        <div class="video-preview-header">
+          <span id="video-preview-title" class="video-preview-title"></span>
+          <button id="clear-video-btn" type="button" class="secondary small-btn">Убрать видео</button>
+        </div>
+        <video id="video-preview-player" controls playsinline></video>
+      </div>
+
+      <div id="reply-preview-box" class="reply-preview-box hidden">
+        <div class="reply-preview-content">
+          <div id="reply-preview-author" class="reply-preview-author"></div>
+          <div id="reply-preview-text" class="reply-preview-text"></div>
+        </div>
+        <button id="cancel-reply-btn" type="button" class="secondary small-btn">✕</button>
+      </div>
+
+      <form id="msg-form" class="composer disabled">
+        <label class="file-label" title="Прикрепить видео (до 100 МБ)">
+          🎬 Видео
+          <input id="video-file" type="file" accept="video/*" disabled />
+        </label>
+        <span id="selected-file-name" class="file-name"></span>
+        <input id="msg-text" type="text" placeholder="Введите сообщение..." maxlength="4000" disabled />
+        <button id="send-btn" type="submit" disabled>Отправить</button>
+      </form>
+    </main>
+  </div>
+
+  <div id="forward-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="forward-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div id="forward-modal-title" class="modal-title">Переслать сообщение</div>
+        <button id="close-forward-modal-btn" type="button" class="secondary small-btn">✕</button>
+      </div>
+      <div id="forward-source-preview" class="forward-source-preview"></div>
+      <div id="forward-contacts-list" class="forward-contacts-list"></div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
